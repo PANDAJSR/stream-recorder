@@ -1,0 +1,49 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.12.0'
+          arch: win64_msvc2022_64
+          modules: qt5compat qtshadertools
+          aqtsource: git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GStreamer SDK
+        shell: pwsh
+        run: ./packaging/gstreamer.ps1
+      - name: Build
+        shell: pwsh
+        env:
+          CXXFLAGS: /Zc:__cplusplus /permissive-
+        run: |
+          $env:QMAKE = (Join-Path $env:QT_ROOT_DIR "bin/qmake.exe").Replace('\', '/')
+          cargo build --release --locked
+      - name: Package Windows x64
+        shell: pwsh
+        run: ./packaging/package.ps1
+      - name: Exercise packaged EXE
+        shell: pwsh
+        run: ./packaging/smoke.ps1
+      - name: Upload Windows downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stream-Recorder-Windows-x64
+          path: |
+            dist/Stream-Recorder-Setup-x64.exe
+            dist/Stream-Recorder-Portable-x64.zip
+          if-no-files-found: error

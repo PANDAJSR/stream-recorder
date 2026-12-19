@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/recorder">
+    <file>Main.qml</file>
+    <file>PreviewTile.qml</file>
+  </qresource>
+</RCC>
