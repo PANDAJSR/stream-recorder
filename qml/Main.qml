@@ -67,7 +67,8 @@ Controls.ApplicationWindow {
             const row = {
                 key: item.id, label: item.label, online: item.online,
                 armed: item.armed, recording: item.recording, splitting: item.splitting,
-                seconds: item.seconds, message: item.message, lastFile: item.last_file
+                seconds: item.seconds, message: item.message, lastFile: item.last_file,
+                previewEnabled: item.preview_enabled
             }
             let index = -1
             for (let i = 0; i < sources.count; ++i) {

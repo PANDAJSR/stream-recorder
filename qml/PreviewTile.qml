@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic as Controls
 import QtQuick.Layouts
 import RinUI as Rin
 
@@ -13,11 +14,13 @@ Rectangle {
     required property int seconds
     required property string message
     required property string lastFile
+    required property bool previewEnabled
 
     property int generation: -1
     property bool hasFrame: false
     property real lastFrameAt: 0
     property bool stale: false
+    readonly property bool compactActions: width < 405
     readonly property color ink: "#1c2634"
     readonly property color muted: "#5b6878"
 
@@ -43,28 +46,46 @@ Rectangle {
         return states[value] || value
     }
 
+    function resetPreview() {
+        generation = -1
+        hasFrame = false
+        lastFrameAt = 0
+        stale = false
+        preview.source = ""
+    }
+
     onOnlineChanged: {
-        if (!online) {
-            generation = -1
-            hasFrame = false
-            lastFrameAt = 0
-            stale = false
-            preview.source = ""
-        }
+        if (!online)
+            resetPreview()
+    }
+
+    onPreviewEnabledChanged: {
+        if (!previewEnabled)
+            resetPreview()
+    }
+
+    component TileButton: Rin.Button {
+        required property string label
+        Layout.minimumWidth: tile.compactActions ? 29 : implicitWidth
+        Layout.preferredWidth: tile.compactActions ? 29 : implicitWidth
+        text: tile.compactActions ? "" : label
+        Accessible.name: label
+        Controls.ToolTip.text: label
+        Controls.ToolTip.visible: hovered
+        Controls.ToolTip.delay: 350
     }
 
     Timer {
-        interval: 125
+        interval: 32
         repeat: true
-        running: tile.online && tile.visible
+        running: tile.online && tile.previewEnabled && tile.visible
         onTriggered: {
             const now = Date.now()
-            const frame = Recorder.preview(tile.key, tile.generation)
-            if (frame.length) {
-                const at = frame.indexOf("|")
-                tile.generation = Number(frame.slice(0, at))
+            const token = Recorder.preview_token(tile.key, tile.generation)
+            if (token.length) {
+                tile.generation = Number(token.slice(token.indexOf("/") + 1))
                 tile.lastFrameAt = now
-                preview.source = frame.slice(at + 1)
+                preview.source = "image://preview/" + token
             }
             tile.stale = tile.hasFrame && now - tile.lastFrameAt > 2500
         }
@@ -117,14 +138,14 @@ Rectangle {
                 cache: false
                 retainWhileLoading: true
                 onStatusChanged: {
-                    if (status === Image.Ready && tile.online)
+                    if (status === Image.Ready && tile.online && tile.previewEnabled)
                         tile.hasFrame = true
                 }
             }
             Text {
                 anchors.centerIn: parent
                 visible: !tile.hasFrame
-                text: tile.online ? "等待画面" : "离线"
+                text: !tile.online ? "离线" : tile.previewEnabled ? "等待画面" : "预览已暂停"
                 color: "#d2dce9"
                 font.pixelSize: 13
             }
@@ -138,27 +159,35 @@ Rectangle {
             font.pixelSize: 12
         }
 
-        GridLayout {
+        RowLayout {
             Layout.fillWidth: true
-            columns: width >= 254 ? 3 : width >= 168 ? 2 : 1
-            columnSpacing: 6
-            rowSpacing: 4
-            Rin.Button {
-                text: tile.armed ? "停止录制" : "开始录制"
+            spacing: 4
+            TileButton {
+                label: tile.armed ? "停止录制" : "开始录制"
+                icon.name: tile.armed ? "ic_fluent_stop_20_regular" : "ic_fluent_record_20_regular"
                 highlighted: tile.online && !tile.armed
                 enabled: tile.online || tile.armed
                 onClicked: Recorder.command(tile.key, tile.armed ? "stop" : "start")
             }
-            Rin.Button {
-                text: "分割"
+            TileButton {
+                label: "分割"
+                icon.name: "ic_fluent_cut_20_regular"
                 enabled: tile.recording && !tile.splitting
                 onClicked: Recorder.command(tile.key, "split")
             }
-            Rin.Button {
-                text: "打开上一段"
+            TileButton {
+                label: "打开上一段"
+                icon.name: "ic_fluent_folder_open_20_regular"
                 enabled: tile.lastFile.length > 0
                 onClicked: Qt.openUrlExternally(Recorder.file_url(tile.lastFile))
             }
+            TileButton {
+                label: tile.previewEnabled ? "暂停预览" : "继续预览"
+                icon.name: tile.previewEnabled ? "ic_fluent_pause_20_regular" : "ic_fluent_play_20_regular"
+                enabled: tile.online
+                onClicked: Recorder.command(tile.key, tile.previewEnabled ? "pause-preview" : "resume-preview")
+            }
+            Item { Layout.fillWidth: true }
         }
     }
 }

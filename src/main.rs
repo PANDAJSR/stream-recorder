@@ -31,6 +31,16 @@ fn run() -> Result<i32> {
         theme.toggle_theme(rinui_host::cxx_qt_lib::QString::from("Light"));
     })?;
     let backend = ui::ffi::make_backend();
+    let preview_source = backend.as_ref().expect("backend object").preview_source();
+    host.configure_engine(|engine| {
+        // Register the provider synchronously on the Qt thread. Qt owns the
+        // provider and its cloned preview source until this engine is destroyed.
+        unsafe {
+            engine.with_raw_engine_mut(|engine| {
+                ui::ffi::install_preview_provider(engine, preview_source);
+            });
+        }
+    })?;
     host.expose_qobject("Recorder", backend)?;
     let root = host.load(&QmlSource::Url("qrc:/recorder/Main.qml".to_owned()))?;
     if args.iter().any(|arg| arg == "--smoke-test") {

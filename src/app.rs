@@ -124,6 +124,24 @@ pub struct App {
     worker: Option<JoinHandle<()>>,
 }
 
+pub struct PreviewSource {
+    state: Arc<Mutex<Overview>>,
+}
+
+impl PreviewSource {
+    pub fn buffer(&self, slot: u32) -> Option<gst::Buffer> {
+        let view = self
+            .state
+            .lock()
+            .unwrap()
+            .views
+            .values()
+            .find(|view| view.preview_slot == slot)
+            .cloned();
+        view.and_then(|view| view.preview_frame())
+    }
+}
+
 impl Default for App {
     fn default() -> Self {
         Self::new(Settings::path())
@@ -183,9 +201,15 @@ impl App {
         .unwrap_or_else(|_| "{}".into())
     }
 
-    pub fn preview(&self, id: &str, after: i32) -> String {
+    pub fn preview_token(&self, id: &str, after: i32) -> Option<(u32, i32)> {
         let view = self.state.lock().unwrap().views.get(id).cloned();
-        view.map(|view| view.preview(after)).unwrap_or_default()
+        view.and_then(|view| view.preview_token(after))
+    }
+
+    pub fn preview_source(&self) -> PreviewSource {
+        PreviewSource {
+            state: self.state.clone(),
+        }
     }
 
     pub fn close(&mut self) {

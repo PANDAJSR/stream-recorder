@@ -1,13 +1,12 @@
 use crate::srs::Stream;
 use anyhow::{anyhow, ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use gst::prelude::*;
 use serde::Serialize;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -17,16 +16,19 @@ use std::{
 const POLL: Duration = Duration::from_millis(15);
 const RECONNECT: Duration = Duration::from_secs(1);
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(8);
+pub const PREVIEW_WIDTH: i32 = 1280;
+pub const PREVIEW_HEIGHT: i32 = 720;
+static NEXT_PREVIEW_SLOT: AtomicU32 = AtomicU32::new(1);
 
 const INPUT: &str = "
     souphttpsrc name=network timeout=7 retries=0 ! flvdemux name=demux
     demux.video ! queue ! h264parse config-interval=-1 !
         video/x-h264,stream-format=avc,alignment=au ! tee name=video
     video. ! queue ! appsink name=video_encoded sync=false async=false
-    video. ! queue leaky=downstream max-size-buffers=12 max-size-bytes=0 max-size-time=0 !
-        decodebin ! videoconvert ! videoscale add-borders=true ! videorate drop-only=true !
-        video/x-raw,width=480,height=270,framerate=8/1,pixel-aspect-ratio=1/1 !
-        jpegenc quality=72 ! appsink name=preview sync=false async=false max-buffers=1 drop=true
+    video. ! queue name=preview_input leaky=downstream max-size-buffers=12 max-size-bytes=0 max-size-time=0 !
+        decodebin ! videorate max-rate=30 ! videoscale add-borders=true ! videoconvert !
+        video/x-raw,format=RGBA,width=1280,height=720,pixel-aspect-ratio=1/1 !
+        appsink name=preview sync=false async=false max-buffers=1 drop=true
     demux.audio ! queue ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw !
         appsink name=audio_encoded sync=false async=false
 ";
@@ -35,6 +37,7 @@ pub enum Command {
     Start,
     Stop,
     Split,
+    SetPreview(bool),
     Quit,
 }
 
@@ -49,16 +52,28 @@ pub struct Status {
     pub seconds: u64,
     pub message: String,
     pub last_file: String,
+    pub preview_enabled: bool,
 }
 
-#[derive(Default)]
 struct Preview {
+    enabled: bool,
+    needs_keyframe: bool,
+    first_pts: Option<gst::ClockTime>,
     generation: i32,
-    jpeg: Vec<u8>,
+    frame: Option<gst::Buffer>,
+}
+
+impl Preview {
+    fn clear(&mut self) {
+        self.frame = None;
+        self.needs_keyframe = true;
+        self.first_pts = None;
+    }
 }
 
 pub struct View {
     status: Mutex<Status>,
+    pub preview_slot: u32,
     preview: Mutex<Preview>,
 }
 
@@ -75,8 +90,16 @@ impl View {
                 seconds: 0,
                 message: "Connecting…".into(),
                 last_file: String::new(),
+                preview_enabled: true,
             }),
-            preview: Mutex::new(Preview::default()),
+            preview_slot: NEXT_PREVIEW_SLOT.fetch_add(1, Ordering::Relaxed),
+            preview: Mutex::new(Preview {
+                enabled: true,
+                needs_keyframe: true,
+                first_pts: None,
+                generation: 0,
+                frame: None,
+            }),
         }
     }
 
@@ -84,17 +107,55 @@ impl View {
         self.status.lock().unwrap().clone()
     }
 
-    pub fn preview(&self, after: i32) -> String {
+    pub fn preview_token(&self, after: i32) -> Option<(u32, i32)> {
         let preview = self.preview.lock().unwrap();
-        if preview.generation == after || preview.jpeg.is_empty() {
-            return String::new();
+        (preview.generation != after && preview.frame.is_some())
+            .then_some((self.preview_slot, preview.generation))
+    }
+
+    pub fn preview_frame(&self) -> Option<gst::Buffer> {
+        self.preview.lock().unwrap().frame.clone()
+    }
+
+    fn set_preview(&self, enabled: bool) {
+        let mut preview = self.preview.lock().unwrap();
+        if preview.enabled != enabled {
+            preview.enabled = enabled;
+            preview.clear();
         }
-        let jpeg = STANDARD.encode(&preview.jpeg);
-        format!("{}|data:image/jpeg;base64,{jpeg}", preview.generation)
     }
 
     fn clear_preview(&self) {
-        self.preview.lock().unwrap().jpeg.clear();
+        self.preview.lock().unwrap().clear();
+    }
+
+    fn pass_preview_packet(&self, buffer: &gst::BufferRef) -> bool {
+        let mut preview = self.preview.lock().unwrap();
+        if !preview.enabled {
+            return false;
+        }
+        if preview.needs_keyframe {
+            if buffer.flags().contains(gst::BufferFlags::DELTA_UNIT) {
+                return false;
+            }
+            preview.needs_keyframe = false;
+            preview.first_pts = buffer.pts();
+        }
+        true
+    }
+
+    fn store_preview_frame(&self, buffer: &gst::BufferRef) {
+        let mut preview = self.preview.lock().unwrap();
+        if preview.enabled
+            && !preview.needs_keyframe
+            && !buffer
+                .pts()
+                .zip(preview.first_pts)
+                .is_some_and(|(pts, first)| pts < first)
+        {
+            preview.generation = preview.generation.wrapping_add(1);
+            preview.frame = Some(buffer.to_owned());
+        }
     }
 }
 
@@ -191,17 +252,27 @@ impl Input {
                     .build(),
             );
         }
+        let gate_view = Arc::clone(view);
+        pipeline
+            .by_name("preview_input")
+            .and_then(|queue| queue.static_pad("src"))
+            .context("Preview gate is missing")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
+                match probe.buffer() {
+                    Some(buffer) if !gate_view.pass_preview_packet(buffer) => {
+                        gst::PadProbeReturn::Drop
+                    }
+                    _ => gst::PadProbeReturn::Ok,
+                }
+            })
+            .context("Could not install the preview gate")?;
         let view = Arc::clone(view);
         sink(&pipeline, "preview")?.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let data = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let mut preview = view.preview.lock().unwrap();
-                    preview.generation = preview.generation.wrapping_add(1);
-                    preview.jpeg.clear();
-                    preview.jpeg.extend_from_slice(data.as_slice());
+                    view.store_preview_frame(buffer);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -256,7 +327,6 @@ pub fn check_plugins() -> Result<()> {
         "videoconvert",
         "videoscale",
         "videorate",
-        "jpegenc",
         "appsink",
         "appsrc",
         "splitmuxsink",
@@ -316,6 +386,7 @@ impl Session {
                         recorder.split();
                     }
                 }
+                Ok(Command::SetPreview(enabled)) => self.view.set_preview(enabled),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let published = live.lock().unwrap().clone();
@@ -433,6 +504,8 @@ impl Session {
     fn update_view(&self, published: bool) {
         let mut status = self.view.status.lock().unwrap();
         status.online = published;
+        let preview = self.view.preview.lock().unwrap();
+        status.preview_enabled = preview.enabled;
         status.armed = self.armed;
         status.recording = self.recorder.is_some();
         status.splitting = self
@@ -455,7 +528,7 @@ impl Session {
             "Offline · will resume recording".into()
         } else if !published {
             "Offline".into()
-        } else if self.view.preview.lock().unwrap().jpeg.is_empty() {
+        } else if preview.enabled && preview.frame.is_none() {
             "Waiting for video…".into()
         } else {
             "Live".into()
@@ -691,15 +764,34 @@ pub fn smoke_test(url: &str, folder: &Path) -> Result<()> {
             worker.view.status().message
         )
     };
-    wait_for(&|_| !worker.view.preview(-1).is_empty())?;
+    wait_for(&|_| worker.view.preview_token(-1).is_some())?;
+    let frame = worker.view.preview_frame().context("No preview frame")?;
+    ensure!(
+        frame.size() == PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 4,
+        "Preview must deliver a packed 720p RGBA frame"
+    );
     worker.send(Command::Start);
-    wait_for(&|status| status.recording && status.seconds >= 2)?;
+    wait_for(&|status| status.recording && status.seconds >= 1)?;
+    worker.send(Command::SetPreview(false));
+    wait_for(&|status| !status.preview_enabled && status.recording && status.seconds >= 2)?;
+    ensure!(
+        worker.view.preview_frame().is_none(),
+        "Paused preview produced a frame"
+    );
     let changed = folder.join("新目录 100%");
     fs::create_dir(&changed)?;
     *destination.lock().unwrap() = changed.clone();
     worker.send(Command::Split);
     wait_for(&|status| !status.last_file.is_empty() && status.recording)?;
     let first = worker.view.status().last_file;
+    ensure!(
+        worker.view.preview_frame().is_none(),
+        "Splitting unexpectedly resumed preview"
+    );
+    worker.send(Command::SetPreview(true));
+    wait_for(&|status| {
+        status.preview_enabled && status.recording && worker.view.preview_frame().is_some()
+    })?;
     ensure!(
         Path::new(&first).parent() == Some(folder),
         "First segment moved after the folder changed"

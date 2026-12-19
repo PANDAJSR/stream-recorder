@@ -1,8 +1,8 @@
 use crate::{
-    app::{App, Settings},
-    media::Command,
+    app::{App, PreviewSource, Settings},
+    media::{Command, PREVIEW_HEIGHT, PREVIEW_WIDTH},
 };
-use rinui_host::cxx_qt_lib::QString;
+use rinui_host::cxx_qt_lib::{c_void, QImage, QImageFormat, QString};
 
 #[cxx_qt::bridge(namespace = "recorder")]
 pub mod ffi {
@@ -10,11 +10,24 @@ pub mod ffi {
     unsafe extern "C++" {
         include!("cxx-qt-lib/qstring.h");
         type QString = rinui_host::cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qimage.h");
+        type QImage = rinui_host::cxx_qt_lib::QImage;
+        include!("cxx-qt-lib/qqmlapplicationengine.h");
+        type QQmlApplicationEngine = rinui_host::cxx_qt_lib::QQmlApplicationEngine;
     }
 
     unsafe extern "C++" {
         include!("factory.h");
         pub fn make_backend() -> UniquePtr<Backend>;
+        pub fn install_preview_provider(
+            engine: Pin<&mut QQmlApplicationEngine>,
+            source: Box<PreviewSource>,
+        );
+    }
+
+    extern "Rust" {
+        type PreviewSource;
+        fn preview_image(self: &PreviewSource, slot: u32) -> QImage;
     }
 
     extern "RustQt" {
@@ -35,7 +48,7 @@ pub mod ffi {
         #[qinvokable]
         fn snapshot(self: &Backend) -> QString;
         #[qinvokable]
-        fn preview(self: &Backend, id: QString, after: i32) -> QString;
+        fn preview_token(self: &Backend, id: QString, after: i32) -> QString;
         #[qinvokable]
         fn command(self: &Backend, id: QString, action: QString);
         #[qinvokable]
@@ -82,8 +95,16 @@ impl ffi::Backend {
         QString::from(self.app.snapshot().as_str())
     }
 
-    fn preview(&self, id: QString, after: i32) -> QString {
-        QString::from(self.app.preview(&id.to_string(), after).as_str())
+    pub fn preview_source(&self) -> Box<PreviewSource> {
+        Box::new(self.app.preview_source())
+    }
+
+    fn preview_token(&self, id: QString, after: i32) -> QString {
+        self.app
+            .preview_token(&id.to_string(), after)
+            .map_or_else(QString::default, |(slot, generation)| {
+                QString::from(format!("{slot}/{generation}").as_str())
+            })
     }
 
     fn file_url(&self, path: QString) -> QString {
@@ -105,8 +126,48 @@ impl ffi::Backend {
             "start" => Command::Start,
             "stop" => Command::Stop,
             "split" => Command::Split,
+            "pause-preview" => Command::SetPreview(false),
+            "resume-preview" => Command::SetPreview(true),
             _ => return,
         };
         self.app.action(id.to_string(), action);
+    }
+}
+
+impl PreviewSource {
+    fn preview_image(&self, slot: u32) -> QImage {
+        let Some(mapped) = self
+            .buffer(slot)
+            .and_then(|buffer| buffer.into_mapped_buffer_readable().ok())
+        else {
+            return QImage::default();
+        };
+        let bytes = mapped.as_slice();
+        let expected = PREVIEW_WIDTH as usize * PREVIEW_HEIGHT as usize * 4;
+        if bytes.len() != expected || bytes.as_ptr().align_offset(4) != 0 {
+            return QImage::default();
+        }
+
+        extern "C" fn release_frame(mapping: *mut c_void) {
+            // Qt calls this once when the last image sharing the mapped buffer is destroyed.
+            drop(unsafe {
+                Box::from_raw(mapping.cast::<gst::MappedBuffer<gst::buffer::Readable>>())
+            });
+        }
+
+        let pixels = bytes.as_ptr();
+        let mapping = Box::into_raw(Box::new(mapped)).cast();
+        // RGBA caps fix the packed stride at width * 4. Qt only reads the pixels
+        // and keeps the GStreamer buffer mapped until its last image copy is dropped.
+        unsafe {
+            QImage::from_raw_parts(
+                pixels,
+                PREVIEW_WIDTH,
+                PREVIEW_HEIGHT,
+                QImageFormat::Format_RGBA8888,
+                release_frame,
+                mapping,
+            )
+        }
     }
 }
