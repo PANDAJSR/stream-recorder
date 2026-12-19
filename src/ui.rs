@@ -3,7 +3,6 @@ use crate::{
     media::Command,
 };
 use rinui_host::cxx_qt_lib::QString;
-use std::pin::Pin;
 
 #[cxx_qt::bridge(namespace = "recorder")]
 pub mod ffi {
@@ -25,11 +24,13 @@ pub mod ffi {
         #[qinvokable]
         fn settings(self: &Backend) -> QString;
         #[qinvokable]
-        fn connect_server(
-            self: Pin<&mut Backend>,
+        fn apply_settings(
+            self: &Backend,
+            request: i32,
             api: QString,
             playback: QString,
             folder: QString,
+            columns: i32,
         );
         #[qinvokable]
         fn snapshot(self: &Backend) -> QString;
@@ -52,19 +53,29 @@ pub struct BackendRust {
 impl ffi::Backend {
     fn settings(&self) -> QString {
         QString::from(
-            serde_json::to_string(&self.app.settings)
+            serde_json::to_string(&self.app.settings())
                 .unwrap_or_default()
                 .as_str(),
         )
     }
 
-    fn connect_server(mut self: Pin<&mut Self>, api: QString, playback: QString, folder: QString) {
-        use cxx_qt::CxxQtType;
-        self.as_mut().rust_mut().app.connect(Settings {
-            api: api.to_string(),
-            playback: playback.to_string(),
-            folder: folder.to_string(),
-        });
+    fn apply_settings(
+        &self,
+        request: i32,
+        api: QString,
+        playback: QString,
+        folder: QString,
+        columns: i32,
+    ) {
+        self.app.apply(
+            request,
+            Settings {
+                api: api.to_string(),
+                playback: playback.to_string(),
+                folder: folder.to_string(),
+                columns: columns.clamp(1, 4) as u8,
+            },
+        );
     }
 
     fn snapshot(&self) -> QString {

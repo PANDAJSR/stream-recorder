@@ -27,6 +27,9 @@ fn run() -> Result<i32> {
             .with_version(env!("CARGO_PKG_VERSION")),
         ..HostConfig::default()
     })?;
+    host.with_theme_manager_mut(|theme| {
+        theme.toggle_theme(rinui_host::cxx_qt_lib::QString::from("Light"));
+    })?;
     let backend = ui::ffi::make_backend();
     host.expose_qobject("Recorder", backend)?;
     let root = host.load(&QmlSource::Url("qrc:/recorder/Main.qml".to_owned()))?;

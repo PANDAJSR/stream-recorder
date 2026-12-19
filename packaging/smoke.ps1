@@ -47,8 +47,8 @@ try {
     Start-Sleep -Seconds 1
     $records = Join-Path $env:RUNNER_TEMP "recorder-test-segments"
     Run-Recorder @("--media-test", "http://127.0.0.1:18976/live/smoke.flv", "`"$records`"")
-    $segments = @(Get-ChildItem $records -Filter *.mp4)
-    if ($segments.Count -ne 2 -or (Get-ChildItem $records -Filter *.part)) {
+    $segments = @(Get-ChildItem $records -Filter *.mp4 -Recurse)
+    if ($segments.Count -ne 2 -or (Get-ChildItem $records -Filter *.part -Recurse)) {
         throw "Expected two finalized MP4s after split and stop"
     }
     foreach ($segment in $segments) {

@@ -2,7 +2,7 @@ name: Windows build
 
 on:
   push:
-    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -34,6 +34,8 @@ jobs:
           CXXFLAGS: /Zc:__cplusplus /permissive-
         run: |
           $env:QMAKE = (Join-Path $env:QT_ROOT_DIR "bin/qmake.exe").Replace('\', '/')
+          cargo test --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
       - name: Package Windows x64
         shell: pwsh
@@ -49,3 +51,23 @@ jobs:
             dist/Stream-Recorder-Setup-x64.exe
             dist/Stream-Recorder-Portable-x64.zip
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Stream-Recorder-Windows-x64
+          path: dist
+      - name: Publish tested installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Stream Recorder $GITHUB_REF_NAME" \
+            dist/Stream-Recorder-Setup-x64.exe dist/Stream-Recorder-Portable-x64.zip

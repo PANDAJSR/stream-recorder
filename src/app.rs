@@ -1,11 +1,12 @@
 use crate::{media, srs};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread::{self, JoinHandle},
@@ -20,6 +21,7 @@ pub struct Settings {
     pub api: String,
     pub playback: String,
     pub folder: String,
+    pub columns: u8,
 }
 
 impl Default for Settings {
@@ -32,6 +34,7 @@ impl Default for Settings {
             api: String::new(),
             playback: String::new(),
             folder: folder.to_string_lossy().into_owned(),
+            columns: 2,
         }
     }
 }
@@ -42,45 +45,80 @@ impl Settings {
             .map(|dirs| dirs.config_dir().join("recorder.json"))
     }
 
-    fn load() -> Self {
-        Self::path()
+    fn load(path: Option<&Path>) -> Self {
+        let mut settings: Self = path
             .and_then(|path| fs::read(path).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.columns = settings.columns.clamp(1, 4);
+        settings
     }
 
-    fn save(&self) -> Result<()> {
-        let Some(path) = Self::path() else {
-            return Ok(());
-        };
-        fs::create_dir_all(path.parent().expect("settings directory"))?;
-        fs::write(path, serde_json::to_vec_pretty(self)?)?;
+    fn check_folder(&self) -> Result<()> {
+        let folder = Path::new(&self.folder);
+        ensure!(folder.is_absolute(), "请输入录制目录的绝对路径");
+        fs::create_dir_all(folder).context("无法创建录制目录")?;
+        tempfile::NamedTempFile::new_in(folder).context("无法写入录制目录")?;
         Ok(())
+    }
+
+    fn save(&self, path: Option<&Path>) -> Result<()> {
+        let Some(path) = path else { return Ok(()) };
+        let parent = path.parent().context("找不到设置目录")?;
+        fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn endpoint(&self) -> Result<Option<srs::Endpoint>> {
+        if self.api.is_empty() && self.playback.is_empty() {
+            return Ok(None);
+        }
+        srs::Endpoint::new(&self.api, &self.playback)
+            .map(Some)
+            .context("请检查 SRS API 和 HTTP-FLV 地址")
+    }
+
+    fn normalize(&mut self) {
+        self.api = self.api.trim().to_owned();
+        self.playback = self.playback.trim().to_owned();
+        self.folder = self.folder.trim().to_owned();
+        self.columns = self.columns.clamp(1, 4);
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Serialize)]
+struct ApplyResult {
+    request: i32,
+    error: Option<String>,
+}
+
 struct Overview {
     message: String,
     connected: bool,
     views: Views,
+    settings: Settings,
+    options_result: Option<ApplyResult>,
 }
 
 enum Command {
-    Connect(Settings),
+    Apply(i32, Settings),
     Media(String, media::Command),
     Quit,
 }
 
 #[derive(Serialize)]
-struct Snapshot {
-    message: String,
+struct Snapshot<'a> {
+    message: &'a str,
     connected: bool,
     streams: Vec<media::Status>,
+    columns: u8,
+    options_result: &'a Option<ApplyResult>,
 }
 
 pub struct App {
-    pub settings: Settings,
     state: Arc<Mutex<Overview>>,
     tx: mpsc::Sender<Command>,
     worker: Option<JoinHandle<()>>,
@@ -88,31 +126,45 @@ pub struct App {
 
 impl Default for App {
     fn default() -> Self {
-        let settings = Settings::load();
+        Self::new(Settings::path())
+    }
+}
+
+impl App {
+    fn new(path: Option<PathBuf>) -> Self {
+        let settings = Settings::load(path.as_deref());
         let state = Arc::new(Mutex::new(Overview {
-            message: "Enter the SRS addresses to discover streams.".into(),
-            ..Overview::default()
+            message: String::new(),
+            connected: false,
+            views: Views::new(),
+            settings,
+            options_result: None,
         }));
         let (tx, rx) = mpsc::channel();
         let worker_state = state.clone();
         let worker = thread::spawn(move || {
-            if let Err(error) = run(&worker_state, rx) {
+            if let Err(error) = run(&worker_state, rx, path.as_deref()) {
                 worker_state.lock().unwrap().message = format!("{error:#}");
             }
         });
         Self {
-            settings,
             state,
             tx,
             worker: Some(worker),
         }
     }
-}
 
-impl App {
-    pub fn connect(&mut self, settings: Settings) {
-        self.settings = settings.clone();
-        let _ = self.tx.send(Command::Connect(settings));
+    pub fn settings(&self) -> Settings {
+        self.state.lock().unwrap().settings.clone()
+    }
+
+    pub fn apply(&self, request: i32, settings: Settings) {
+        if self.tx.send(Command::Apply(request, settings)).is_err() {
+            self.state.lock().unwrap().options_result = Some(ApplyResult {
+                request,
+                error: Some("设置服务已停止，请重新打开应用。".into()),
+            });
+        }
     }
 
     pub fn action(&self, id: String, action: media::Command) {
@@ -122,9 +174,11 @@ impl App {
     pub fn snapshot(&self) -> String {
         let state = self.state.lock().unwrap();
         serde_json::to_string(&Snapshot {
-            message: state.message.clone(),
+            message: &state.message,
             connected: state.connected,
             streams: state.views.values().map(|view| view.status()).collect(),
+            columns: state.settings.columns,
+            options_result: &state.options_result,
         })
         .unwrap_or_else(|_| "{}".into())
     }
@@ -148,10 +202,17 @@ impl Drop for App {
     }
 }
 
-fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>) -> Result<()> {
+fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Path>) -> Result<()> {
     let client = Client::builder().timeout(Duration::from_secs(3)).build()?;
-    let mut endpoint: Option<srs::Endpoint> = None;
-    let mut folder = PathBuf::new();
+    let mut settings = state.lock().unwrap().settings.clone();
+    let mut endpoint = match settings.endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            state.lock().unwrap().message = format!("{error:#}");
+            None
+        }
+    };
+    let folder = Arc::new(Mutex::new(PathBuf::from(&settings.folder)));
     let mut workers: BTreeMap<String, media::Worker> = BTreeMap::new();
     let mut next_poll = Instant::now();
     loop {
@@ -162,37 +223,57 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>) -> Result<()> {
                     worker.send(command);
                 }
             }
-            Ok(Command::Connect(settings)) => {
-                if workers.values().any(|worker| worker.view.status().armed) {
-                    state.lock().unwrap().message =
-                        "Stop all recordings before changing servers.".into();
-                    continue;
-                }
+            Ok(Command::Apply(request, mut pending)) => {
+                pending.normalize();
+                let server_changed =
+                    pending.api != settings.api || pending.playback != settings.playback;
                 let validated = (|| -> Result<_> {
-                    let endpoint = srs::Endpoint::new(&settings.api, &settings.playback)?;
-                    let folder = PathBuf::from(settings.folder.trim());
-                    anyhow::ensure!(folder.is_absolute(), "Choose an absolute recording folder");
-                    fs::create_dir_all(&folder).context("Could not create the recording folder")?;
-                    settings.save().context("Could not save settings")?;
-                    Ok((endpoint, folder))
+                    let endpoint = pending.endpoint()?;
+                    if server_changed {
+                        ensure!(
+                            workers.values().all(|worker| !worker.view.status().armed),
+                            "请先停止录制，再更换 SRS 地址"
+                        );
+                    }
+                    if pending.folder != settings.folder {
+                        pending.check_folder()?;
+                    }
+                    pending.save(config).context("无法保存选项")?;
+                    Ok(endpoint)
                 })();
                 match validated {
-                    Ok((new_endpoint, new_folder)) => {
-                        workers
-                            .values()
-                            .for_each(|worker| worker.send(media::Command::Quit));
-                        workers.clear();
+                    Ok(new_endpoint) => {
+                        *folder.lock().unwrap() = PathBuf::from(&pending.folder);
+                        if server_changed {
+                            workers
+                                .values()
+                                .for_each(|worker| worker.send(media::Command::Quit));
+                            workers.clear();
+                            endpoint = new_endpoint;
+                            next_poll = Instant::now();
+                        }
+                        settings = pending;
                         let mut overview = state.lock().unwrap();
-                        overview.views.clear();
-                        overview.message = "Connecting to SRS…".into();
-                        overview.connected = false;
-                        endpoint = Some(new_endpoint);
-                        folder = new_folder;
-                        next_poll = Instant::now();
+                        if server_changed {
+                            overview.views.clear();
+                            overview.message = if endpoint.is_some() {
+                                "正在连接 SRS…".into()
+                            } else {
+                                String::new()
+                            };
+                            overview.connected = false;
+                        }
+                        overview.settings = settings.clone();
+                        overview.options_result = Some(ApplyResult {
+                            request,
+                            error: None,
+                        });
                     }
                     Err(error) => {
-                        state.lock().unwrap().message = format!("{error:#}");
-                        continue;
+                        state.lock().unwrap().options_result = Some(ApplyResult {
+                            request,
+                            error: Some(format!("{error:#}")),
+                        });
                     }
                 }
             }
@@ -205,9 +286,9 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>) -> Result<()> {
         }
         let discovery = endpoint.discover(&client);
         next_poll = Instant::now() + Duration::from_secs(2);
+        let mut state = state.lock().unwrap();
         match discovery {
             Ok(streams) => {
-                let mut state = state.lock().unwrap();
                 for (id, worker) in &workers {
                     if !streams.iter().any(|stream| &stream.id == id) {
                         worker.online(None);
@@ -221,14 +302,11 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>) -> Result<()> {
                     });
                     worker.online(Some(stream.clone()));
                 }
-                if !state.connected || !state.message.starts_with("Connected") {
-                    state.message = "Connected to SRS".into();
-                }
+                state.message = "已连接 SRS".into();
                 state.connected = true;
             }
             Err(error) => {
-                let mut state = state.lock().unwrap();
-                state.message = format!("{error:#}");
+                state.message = format!("SRS 连接失败 · {error:#}");
                 state.connected = false;
             }
         }
@@ -237,4 +315,36 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>) -> Result<()> {
         .values()
         .for_each(|worker| worker.send(media::Command::Quit));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_folder_and_layout_without_an_srs_connection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("recorder.json");
+        let folder = root.path().join("录制 % 01");
+        let app = App::new(Some(file.clone()));
+        let mut settings = app.settings();
+        settings.folder = folder.to_string_lossy().into_owned();
+        settings.columns = 4;
+        app.apply(1, settings);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let error = loop {
+            if let Some(result) = app.state.lock().unwrap().options_result.clone() {
+                assert_eq!(result.request, 1);
+                break result.error;
+            }
+            assert!(Instant::now() < deadline, "options did not complete");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(error, None);
+        assert!(folder.is_dir());
+        let restored = Settings::load(Some(&file));
+        assert_eq!(restored.folder, folder.to_string_lossy());
+        assert_eq!(restored.columns, 4);
+        Ok(())
+    }
 }

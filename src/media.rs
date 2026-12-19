@@ -106,7 +106,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn new(stream: &Stream, folder: PathBuf) -> Self {
+    pub fn new(stream: &Stream, folder: Arc<Mutex<PathBuf>>) -> Self {
         let (commands, queue) = mpsc::channel();
         let view = Arc::new(View::new(stream.id.clone(), stream.label.clone()));
         let online = Arc::new(Mutex::new(Some(stream.clone())));
@@ -271,7 +271,7 @@ pub fn check_plugins() -> Result<()> {
 }
 
 struct Session {
-    folder: PathBuf,
+    folder: Arc<Mutex<PathBuf>>,
     view: Arc<View>,
     input: Option<Input>,
     current: Option<String>,
@@ -284,7 +284,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(folder: PathBuf, view: Arc<View>) -> Self {
+    fn new(folder: Arc<Mutex<PathBuf>>, view: Arc<View>) -> Self {
         Self {
             folder,
             view,
@@ -389,7 +389,7 @@ impl Session {
                     .or(buffer.pts())
                     .context("Video timestamp missing")?;
                 self.recorder = Some(Recorder::new(
-                    &self.folder,
+                    self.folder.clone(),
                     self.view.clone(),
                     caps,
                     self.audio_caps.as_deref(),
@@ -478,7 +478,7 @@ struct Recorder {
 
 impl Recorder {
     fn new(
-        folder: &Path,
+        folder: Arc<Mutex<PathBuf>>,
         view: Arc<View>,
         video_caps: &gst::CapsRef,
         audio_caps: Option<&gst::CapsRef>,
@@ -497,20 +497,26 @@ impl Recorder {
             .take(64)
             .collect();
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%9f");
-        let prefix = folder.join(format!("{name}-{stamp}"));
-        let prefix = prefix.to_string_lossy().into_owned();
+        let prefix = format!("{name}-{stamp}");
+        let initial_folder = folder.lock().unwrap().clone();
+        fs::create_dir_all(&initial_folder).context("Could not create the recording folder")?;
+        let template = initial_folder
+            .join(&prefix)
+            .to_string_lossy()
+            .replace('%', "%%");
         let pipeline = gst::Pipeline::new();
         let mux = gst::ElementFactory::make("splitmuxsink")
             .property("async-finalize", true)
             .property("muxer-factory", "mp4mux")
-            .property(
-                "location",
-                format!("{}-%05d.mp4.part", prefix.replace('%', "%%")),
-            )
+            .property("location", format!("{template}-%05d.mp4.part"))
             .build()?;
         mux.connect("format-location", false, move |values| {
             let segment = values.get(1)?.get::<u32>().ok()?;
-            Some(format!("{prefix}-{segment:05}.mp4.part").to_value())
+            let path = folder
+                .lock()
+                .unwrap()
+                .join(format!("{prefix}-{segment:05}.mp4.part"));
+            Some(path.to_string_lossy().as_ref().to_value())
         });
         pipeline.add(&mux)?;
 
@@ -670,7 +676,8 @@ pub fn smoke_test(url: &str, folder: &Path) -> Result<()> {
         session: "initial".into(),
         url: url.parse()?,
     };
-    let worker = Worker::new(&stream, folder.to_path_buf());
+    let destination = Arc::new(Mutex::new(folder.to_path_buf()));
+    let worker = Worker::new(&stream, destination.clone());
     let wait_for = |check: &dyn Fn(&Status) -> bool| -> Result<()> {
         for _ in 0..150 {
             let status = worker.view.status();
@@ -687,10 +694,22 @@ pub fn smoke_test(url: &str, folder: &Path) -> Result<()> {
     wait_for(&|_| !worker.view.preview(-1).is_empty())?;
     worker.send(Command::Start);
     wait_for(&|status| status.recording && status.seconds >= 2)?;
+    let changed = folder.join("新目录 100%");
+    fs::create_dir(&changed)?;
+    *destination.lock().unwrap() = changed.clone();
     worker.send(Command::Split);
     wait_for(&|status| !status.last_file.is_empty() && status.recording)?;
     let first = worker.view.status().last_file;
+    ensure!(
+        Path::new(&first).parent() == Some(folder),
+        "First segment moved after the folder changed"
+    );
     worker.send(Command::Stop);
     wait_for(&|status| !status.armed && status.last_file != first)?;
+    let last = worker.view.status().last_file;
+    ensure!(
+        Path::new(&last).parent() == Some(changed.as_path()),
+        "Split did not use the new folder"
+    );
     Ok(())
 }

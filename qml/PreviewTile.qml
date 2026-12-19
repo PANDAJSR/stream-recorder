@@ -15,13 +15,16 @@ Rectangle {
     required property string lastFile
 
     property int generation: -1
-    property color ink: "#f0f2f7"
-    property color muted: "#a9b2c2"
+    property bool hasFrame: false
+    property real lastFrameAt: 0
+    property bool stale: false
+    readonly property color ink: "#1c2634"
+    readonly property color muted: "#5b6878"
 
     height: content.implicitHeight + 20
-    color: "#191d24"
-    border.color: recording ? "#ad505a" : "#2e3542"
-    radius: 8
+    color: "white"
+    border.color: recording ? "#dc8a93" : "#d9e0e8"
+    radius: 10
 
     function duration(value) {
         function pad(n) { return String(n).padStart(2, "0") }
@@ -43,6 +46,9 @@ Rectangle {
     onOnlineChanged: {
         if (!online) {
             generation = -1
+            hasFrame = false
+            lastFrameAt = 0
+            stale = false
             preview.source = ""
         }
     }
@@ -52,12 +58,15 @@ Rectangle {
         repeat: true
         running: tile.online && tile.visible
         onTriggered: {
+            const now = Date.now()
             const frame = Recorder.preview(tile.key, tile.generation)
             if (frame.length) {
                 const at = frame.indexOf("|")
                 tile.generation = Number(frame.slice(0, at))
+                tile.lastFrameAt = now
                 preview.source = frame.slice(at + 1)
             }
+            tile.stale = tile.hasFrame && now - tile.lastFrameAt > 2500
         }
     }
 
@@ -75,7 +84,7 @@ Rectangle {
                 implicitWidth: 7
                 implicitHeight: 7
                 radius: 4
-                color: tile.recording ? "#fc6e7b" : tile.online ? "#84d6b0" : "#737d91"
+                color: tile.recording ? "#cb3548" : tile.online ? "#28845e" : "#8491a1"
             }
             Text {
                 Layout.fillWidth: true
@@ -88,7 +97,7 @@ Rectangle {
             }
             Text {
                 visible: tile.recording
-                color: "#ff9aa3"
+                color: "#a52436"
                 text: tile.duration(tile.seconds)
                 font.family: "Consolas"
                 font.pixelSize: 13
@@ -98,7 +107,7 @@ Rectangle {
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: width * 9 / 16
-            color: "#0b0d11"
+            color: "#182330"
             radius: 5
             clip: true
             Image {
@@ -106,27 +115,34 @@ Rectangle {
                 anchors.fill: parent
                 fillMode: Image.PreserveAspectFit
                 cache: false
+                retainWhileLoading: true
+                onStatusChanged: {
+                    if (status === Image.Ready && tile.online)
+                        tile.hasFrame = true
+                }
             }
             Text {
                 anchors.centerIn: parent
-                visible: preview.status !== Image.Ready
+                visible: !tile.hasFrame
                 text: tile.online ? "等待画面" : "离线"
-                color: tile.muted
+                color: "#d2dce9"
                 font.pixelSize: 13
             }
         }
 
         Text {
             Layout.fillWidth: true
-            text: tile.status(tile.message)
-            color: tile.muted
+            text: tile.stale ? "预览暂未更新 · " + tile.status(tile.message) : tile.status(tile.message)
+            color: tile.stale ? "#8a4d16" : tile.muted
             elide: Text.ElideRight
             font.pixelSize: 12
         }
 
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
-            spacing: 6
+            columns: width >= 254 ? 3 : width >= 168 ? 2 : 1
+            columnSpacing: 6
+            rowSpacing: 4
             Rin.Button {
                 text: tile.armed ? "停止录制" : "开始录制"
                 highlighted: tile.online && !tile.armed
@@ -138,7 +154,6 @@ Rectangle {
                 enabled: tile.recording && !tile.splitting
                 onClicked: Recorder.command(tile.key, "split")
             }
-            Item { Layout.fillWidth: true }
             Rin.Button {
                 text: "打开上一段"
                 enabled: tile.lastFile.length > 0

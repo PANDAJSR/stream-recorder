@@ -12,17 +12,26 @@ Controls.ApplicationWindow {
     minimumHeight: 510
     visible: true
     title: "Stream Recorder"
-    color: "#101216"
+    color: "#f3f5f8"
+    palette.window: window.color
+    palette.windowText: window.ink
+    palette.base: "white"
+    palette.text: window.ink
+    palette.highlight: window.accent
+    palette.highlightedText: "white"
 
-    property color ink: "#f0f2f7"
-    property color muted: "#a9b2c2"
-    property color panel: "#191d24"
-    property color stroke: "#2e3542"
-    property color accent: "#8dc9fb"
-    property string connectionText: "输入 Mac 上 SRS 的地址以发现推流。"
+    readonly property color ink: "#1c2634"
+    readonly property color secondaryInk: "#5b6878"
+    readonly property color line: "#d9e0e8"
+    readonly property color accent: "#246bb2"
+    property string connectionText: ""
     property bool connected: false
     property int online: 0
     property int recording: 0
+    property int gridColumns: 2
+    property int requestNumber: 0
+    property int pendingRequest: 0
+    property string gridError: ""
 
     ListModel { id: sources }
 
@@ -30,9 +39,22 @@ Controls.ApplicationWindow {
         const state = JSON.parse(Recorder.snapshot())
         connectionText = state.message || ""
         connected = state.connected || false
-        const items = state.streams || []
+        gridColumns = state.columns || 2
+        const result = state.options_result
+        if (pendingRequest && result && result.request === pendingRequest) {
+            pendingRequest = 0
+            if (options.visible) {
+                options.error = result.error || ""
+                if (!result.error)
+                    options.close()
+            } else {
+                gridError = result.error || ""
+            }
+        }
+
         let live = 0
         let active = 0
+        const items = state.streams || []
         for (let i = 0; i < sources.count; ++i) {
             if (!items.some(item => item.id === sources.get(i).key)) {
                 sources.remove(i)
@@ -61,116 +83,103 @@ Controls.ApplicationWindow {
         recording = active
     }
 
-    function connectServer() {
-        Recorder.connect_server(api.text, playback.text, folder.text)
+    function applySettings(api, playback, folder, columns) {
+        gridError = ""
+        pendingRequest = ++requestNumber
+        Recorder.apply_settings(pendingRequest, api, playback, folder, columns)
     }
 
-    Component.onCompleted: {
-        const settings = JSON.parse(Recorder.settings())
-        api.text = settings.api
-        playback.text = settings.playback
-        folder.text = settings.folder
-        if (api.text.length && playback.text.length && folder.text.length)
-            connectServer()
+    function resizeGrid(columns) {
+        const current = JSON.parse(Recorder.settings())
+        applySettings(current.api, current.playback, current.folder, columns)
     }
 
-    Timer { interval: 300; running: true; repeat: true; onTriggered: window.refresh() }
+    Component.onCompleted: refresh()
+
+    Timer { interval: 250; running: true; repeat: true; onTriggered: window.refresh() }
 
     FolderDialog {
         id: chooseFolder
         title: "选择录制目录"
-        onAccepted: folder.text = Recorder.file_path(selectedFolder.toString())
+        onAccepted: {
+            const path = Recorder.file_path(selectedFolder.toString())
+            if (path.length)
+                folder.text = path
+            else
+                options.error = "无法读取所选目录，请手动输入完整路径。"
+        }
     }
 
     component Entry: Controls.TextField {
         color: window.ink
-        placeholderTextColor: window.muted
-        selectionColor: "#356184"
-        selectedTextColor: "white"
+        placeholderTextColor: window.secondaryInk
         font.family: "Segoe UI"
         font.pixelSize: 13
-        leftPadding: 10
-        rightPadding: 10
-        implicitHeight: 35
+        leftPadding: 11
+        rightPadding: 11
+        implicitHeight: 36
+        selectByMouse: true
         background: Rectangle {
-            color: "#111419"
-            radius: 5
-            border.color: parent.activeFocus ? window.accent : window.stroke
+            color: "white"
+            radius: 6
+            border.color: parent.activeFocus ? window.accent : window.line
         }
     }
 
-    ColumnLayout {
-        anchors.fill: parent
-        anchors.margins: 24
-        spacing: 16
+    Controls.Dialog {
+        id: options
+        parent: Controls.Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(540, window.width - 40)
+        title: "选项"
+        padding: 20
+        modal: true
+        closePolicy: window.pendingRequest ? Controls.Popup.NoAutoClose : Controls.Popup.CloseOnEscape
+        property string error: ""
 
-        RowLayout {
-            Layout.fillWidth: true
-            Text {
-                text: "Stream Recorder"
-                color: window.ink
-                font.family: "Segoe UI"
-                font.pixelSize: 30
-                font.weight: Font.DemiBold
-            }
-            Item { Layout.fillWidth: true }
-            Rectangle {
-                implicitWidth: totals.implicitWidth + 22
-                implicitHeight: 30
-                radius: 6
-                color: window.panel
-                border.color: window.stroke
-                Text {
-                    id: totals
-                    anchors.centerIn: parent
-                    text: window.online + " 路在线  ·  " + window.recording + " 路录制"
-                    color: window.muted
-                    font.family: "Segoe UI"
-                    font.pixelSize: 12
-                }
-            }
+        onAboutToShow: {
+            const current = JSON.parse(Recorder.settings())
+            api.text = current.api
+            playback.text = current.playback
+            folder.text = current.folder
+            error = ""
         }
 
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: connection.implicitHeight + 24
-            radius: 8
-            color: window.panel
-            border.color: window.stroke
-            ColumnLayout {
-                id: connection
-                anchors.fill: parent
-                anchors.margins: 12
-                spacing: 8
+        background: Rectangle {
+            color: "white"
+            radius: 12
+            border.color: window.line
+        }
+
+        header: Text {
+            text: options.title
+            color: window.ink
+            font.family: "Segoe UI"
+            font.pixelSize: 22
+            font.weight: Font.DemiBold
+            leftPadding: 20
+            topPadding: 18
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 14
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 12
+                rowSpacing: 10
+                Text { text: "SRS API"; color: window.ink }
+                Entry { id: api; Layout.fillWidth: true; placeholderText: "http://Mac-IP:1985" }
+                Text { text: "HTTP-FLV"; color: window.ink }
+                Entry { id: playback; Layout.fillWidth: true; placeholderText: "http://Mac-IP:18080" }
+                Text { text: "录制目录"; color: window.ink }
                 RowLayout {
-                    spacing: 8
-                    Text { text: "SRS API"; color: window.ink; Layout.preferredWidth: 72 }
-                    Entry {
-                        id: api
-                        Layout.fillWidth: true
-                        placeholderText: "http://Mac-IP:1985"
-                        onAccepted: window.connectServer()
-                    }
-                    Text { text: "HTTP-FLV"; color: window.ink }
-                    Entry {
-                        id: playback
-                        Layout.fillWidth: true
-                        placeholderText: "http://Mac-IP:18080"
-                        onAccepted: window.connectServer()
-                    }
-                    Rin.Button {
-                        text: "连接 SRS"
-                        highlighted: true
-                        enabled: api.text.length > 0 && playback.text.length > 0
-                        onClicked: window.connectServer()
-                    }
-                }
-                RowLayout {
-                    spacing: 8
-                    Text { text: "录制目录"; color: window.ink; Layout.preferredWidth: 72 }
+                    Layout.fillWidth: true
+                    spacing: 6
                     Entry { id: folder; Layout.fillWidth: true }
                     Rin.Button {
                         text: "浏览"
+                        enabled: !window.pendingRequest
                         onClicked: {
                             const url = Recorder.file_url(folder.text)
                             if (url.length) chooseFolder.currentFolder = url
@@ -178,15 +187,87 @@ Controls.ApplicationWindow {
                         }
                     }
                 }
-                Text {
-                    Layout.fillWidth: true
-                    color: window.connected ? "#84d6b0" : window.muted
-                    text: window.connectionText === "Connected to SRS"
-                          ? "已连接到 SRS" : window.connectionText
-                    elide: Text.ElideRight
-                    font.pixelSize: 12
+            }
+            Text {
+                Layout.fillWidth: true
+                text: options.error || "更改目录后，下一段或下次录制会写入新目录。"
+                color: options.error.length ? "#a32835" : window.secondaryInk
+                wrapMode: Text.Wrap
+                font.pixelSize: 13
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Rin.Button {
+                    text: "取消"
+                    enabled: !window.pendingRequest
+                    onClicked: options.close()
+                }
+                Rin.Button {
+                    text: window.pendingRequest ? "保存中…" : "保存"
+                    highlighted: true
+                    enabled: !window.pendingRequest && folder.text.trim().length > 0
+                    onClicked: {
+                        options.error = ""
+                        window.applySettings(api.text, playback.text, folder.text, window.gridColumns)
+                    }
                 }
             }
+        }
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 22
+        spacing: 14
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Text {
+                text: "Stream Recorder"
+                color: window.ink
+                font.family: "Segoe UI"
+                font.pixelSize: 26
+                font.weight: Font.DemiBold
+            }
+            Item { Layout.fillWidth: true }
+            Text {
+                text: window.online + " 路在线 · " + window.recording + " 路录制"
+                color: window.secondaryInk
+                font.pixelSize: 13
+            }
+            Rin.Button {
+                text: "−"
+                Accessible.name: "减少视频墙列数"
+                enabled: window.gridColumns > 1 && !window.pendingRequest
+                onClicked: window.resizeGrid(window.gridColumns - 1)
+            }
+            Text {
+                text: window.gridColumns + " 列"
+                color: window.ink
+                font.pixelSize: 13
+            }
+            Rin.Button {
+                text: "+"
+                Accessible.name: "增加视频墙列数"
+                enabled: window.gridColumns < 4 && !window.pendingRequest
+                onClicked: window.resizeGrid(window.gridColumns + 1)
+            }
+            Rin.Button {
+                text: "选项"
+                enabled: !window.pendingRequest
+                onClicked: options.open()
+            }
+        }
+
+        Text {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: window.gridError || window.connectionText
+            color: window.connected && !window.gridError ? "#256446" : window.secondaryInk
+            font.pixelSize: 12
+            elide: Text.ElideRight
         }
 
         Item {
@@ -195,13 +276,13 @@ Controls.ApplicationWindow {
             Rectangle {
                 anchors.fill: parent
                 visible: sources.count === 0
-                color: "#14171d"
-                radius: 8
-                border.color: window.stroke
+                color: "#ffffff"
+                radius: 10
+                border.color: window.line
                 Text {
                     anchors.centerIn: parent
-                    text: window.connected ? "等待 SRS 上的推流" : "连接 SRS 后显示视频墙"
-                    color: window.muted
+                    text: window.connected ? "等待 SRS 上的推流" : "在「选项」中设置 SRS 连接"
+                    color: window.secondaryInk
                     font.pixelSize: 15
                 }
             }
@@ -216,8 +297,8 @@ Controls.ApplicationWindow {
                 Controls.ScrollBar.vertical: Controls.ScrollBar {}
                 Grid {
                     id: grid
-                    width: wall.width
-                    columns: wall.width < 740 ? 1 : wall.width < 1440 ? 2 : 3
+                    width: wall.width - 12
+                    columns: window.gridColumns
                     spacing: 12
                     Repeater {
                         model: sources
