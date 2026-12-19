@@ -31,7 +31,7 @@ Controls.ApplicationWindow {
     property int gridColumns: 2
     property int requestNumber: 0
     property int pendingRequest: 0
-    property string gridError: ""
+    property string toolbarError: ""
 
     ListModel { id: sources }
 
@@ -48,7 +48,7 @@ Controls.ApplicationWindow {
                 if (!result.error)
                     options.close()
             } else {
-                gridError = result.error || ""
+                toolbarError = result.error || ""
             }
         }
 
@@ -85,7 +85,7 @@ Controls.ApplicationWindow {
     }
 
     function applySettings(api, playback, folder, columns) {
-        gridError = ""
+        toolbarError = ""
         pendingRequest = ++requestNumber
         Recorder.apply_settings(pendingRequest, api, playback, folder, columns)
     }
@@ -256,6 +256,16 @@ Controls.ApplicationWindow {
                 onClicked: window.resizeGrid(window.gridColumns + 1)
             }
             Rin.Button {
+                text: "打开录制目录"
+                icon.name: "ic_fluent_folder_open_20_regular"
+                enabled: !window.pendingRequest
+                onClicked: {
+                    const url = Recorder.recording_folder_url()
+                    window.toolbarError = url.length && Qt.openUrlExternally(url)
+                        ? "" : "无法打开录制目录，请检查选项中的路径。"
+                }
+            }
+            Rin.Button {
                 text: "选项"
                 enabled: !window.pendingRequest
                 onClicked: options.open()
@@ -265,8 +275,8 @@ Controls.ApplicationWindow {
         Text {
             Layout.fillWidth: true
             visible: text.length > 0
-            text: window.gridError || window.connectionText
-            color: window.connected && !window.gridError ? "#256446" : window.secondaryInk
+            text: window.toolbarError || window.connectionText
+            color: window.toolbarError ? "#a32835" : window.connected ? "#256446" : window.secondaryInk
             font.pixelSize: 12
             elide: Text.ElideRight
         }

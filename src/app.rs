@@ -54,11 +54,15 @@ impl Settings {
         settings
     }
 
-    fn check_folder(&self) -> Result<()> {
+    pub fn ensure_folder(&self) -> Result<&Path> {
         let folder = Path::new(&self.folder);
         ensure!(folder.is_absolute(), "请输入录制目录的绝对路径");
         fs::create_dir_all(folder).context("无法创建录制目录")?;
-        tempfile::NamedTempFile::new_in(folder).context("无法写入录制目录")?;
+        Ok(folder)
+    }
+
+    fn check_folder(&self) -> Result<()> {
+        tempfile::NamedTempFile::new_in(self.ensure_folder()?).context("无法写入录制目录")?;
         Ok(())
     }
 

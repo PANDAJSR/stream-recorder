@@ -37,7 +37,7 @@ Rectangle {
 
     function status(value) {
         const states = {
-            "Connecting…": "正在连接…", "Live": "直播中", "Offline": "离线",
+            "Connecting…": "正在连接…", "Offline": "离线",
             "Waiting for video…": "等待视频…", "Recording": "录制中",
             "Waiting for a keyframe…": "等待关键帧…",
             "Splitting at a keyframe…": "正在等待关键帧分割…",
@@ -152,8 +152,11 @@ Rectangle {
         }
 
         Text {
+            readonly property string streamStatus: tile.message === "Live" ? "" : tile.status(tile.message)
             Layout.fillWidth: true
-            text: tile.stale ? "预览暂未更新 · " + tile.status(tile.message) : tile.status(tile.message)
+            visible: text.length > 0
+            text: tile.stale ? (streamStatus.length ? "预览暂未更新 · " + streamStatus : "预览暂未更新")
+                             : streamStatus
             color: tile.stale ? "#8a4d16" : tile.muted
             elide: Text.ElideRight
             font.pixelSize: 12

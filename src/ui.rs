@@ -52,6 +52,8 @@ pub mod ffi {
         #[qinvokable]
         fn command(self: &Backend, id: QString, action: QString);
         #[qinvokable]
+        fn recording_folder_url(self: &Backend) -> QString;
+        #[qinvokable]
         fn file_url(self: &Backend, path: QString) -> QString;
         #[qinvokable]
         fn file_path(self: &Backend, url: QString) -> QString;
@@ -105,6 +107,16 @@ impl ffi::Backend {
             .map_or_else(QString::default, |(slot, generation)| {
                 QString::from(format!("{slot}/{generation}").as_str())
             })
+    }
+
+    fn recording_folder_url(&self) -> QString {
+        self.app
+            .settings()
+            .ensure_folder()
+            .ok()
+            .and_then(|folder| url::Url::from_file_path(folder).ok())
+            .map(|url| QString::from(url.as_str()))
+            .unwrap_or_default()
     }
 
     fn file_url(&self, path: QString) -> QString {
