@@ -7,7 +7,7 @@ $files = [ordered]@{
 $root = Join-Path $env:RUNNER_TEMP "gstreamer-sdk"
 foreach ($entry in $files.GetEnumerator()) {
     $msi = Join-Path $env:RUNNER_TEMP $entry.Key
-    curl.exe --fail --silent --show-error --location --retry 3 "$base/$($entry.Key)" --output $msi
+    curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --connect-timeout 20 "$base/$($entry.Key)" --output $msi
     if ($LASTEXITCODE -ne 0) { throw "GStreamer download failed" }
     if ((Get-FileHash $msi -Algorithm SHA256).Hash -ne $entry.Value) {
         throw "Unexpected hash for $($entry.Key)"
