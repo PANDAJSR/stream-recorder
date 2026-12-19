@@ -23,6 +23,8 @@ jobs:
           aqtsource: git+https://github.com/miurahr/aqtinstall.git@5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7
           cache: true
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Install GStreamer SDK
         shell: pwsh
         run: ./packaging/gstreamer.ps1

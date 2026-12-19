@@ -17,17 +17,24 @@ $env:Path = ($env:Path -split ';' | Where-Object {
 $env:QT_PLUGIN_PATH = ""
 $env:QML_IMPORT_PATH = ""
 $env:QML2_IMPORT_PATH = ""
-$env:QT_QPA_PLATFORM = "offscreen"
+$env:QT_QPA_PLATFORM = "windows"
+$env:QT_FORCE_STDERR_LOGGING = "1"
 $env:GST_REGISTRY = Join-Path $env:RUNNER_TEMP "recorder-gstreamer-registry.bin"
 function Run-Recorder([string[]]$Arguments) {
-    $job = Start-Process -FilePath $exe -ArgumentList $Arguments -WorkingDirectory $extract -PassThru
+    $out = Join-Path $env:RUNNER_TEMP "recorder-test-stdout.log"
+    $err = Join-Path $env:RUNNER_TEMP "recorder-test-stderr.log"
+    Write-Host "Running recorder $($Arguments[0])"
+    $job = Start-Process -FilePath $exe -ArgumentList $Arguments -WorkingDirectory $extract `
+        -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
     if (!$job.WaitForExit(60000)) {
         $job.Kill()
-        throw "Packaged recorder smoke test timed out"
+        Get-Content $err,$out -ErrorAction SilentlyContinue
+        throw "Packaged recorder $($Arguments[0]) timed out"
     }
     if ($job.ExitCode -ne 0) {
+        Get-Content $err,$out -ErrorAction SilentlyContinue
         Get-Content (Join-Path $env:TEMP "stream-recorder-error.log") -ErrorAction SilentlyContinue
-        throw "Packaged recorder exited with $($job.ExitCode)"
+        throw "Packaged recorder $($Arguments[0]) exited with $($job.ExitCode)"
     }
 }
 Run-Recorder @("--smoke-test")
