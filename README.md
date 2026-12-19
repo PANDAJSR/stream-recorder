@@ -18,7 +18,7 @@
 4. 在录制器填写 `http://Mac-IP:1985`（SRS API）、`http://Mac-IP:18080`（HTTP-FLV）和本地录制目录。每路可独立开始、停止和分割。
 5. 「打开上一段」用系统默认播放器打开已完成的 MP4，也可直接在剪辑软件导入该文件。
 
-服务端需要提供 `GET /api/v1/streams/` 和默认 vhost 的 `/app/name.flv`。应用每两秒刷新在线列表。建议把 SRS API 和录制端留在同一可信局域网。
+服务端需要提供 `GET /api/v1/streams/`、`GET /api/v1/vhosts/` 和默认 vhost 的 `/app/name.flv`。应用每两秒刷新在线列表。建议把 SRS API 和录制端留在同一可信局域网。
 
 ## 录制行为
 

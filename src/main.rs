@@ -29,9 +29,12 @@ fn run() -> Result<i32> {
     })?;
     let backend = ui::ffi::make_backend();
     host.expose_qobject("Recorder", backend)?;
-    let loaded = host.load(&QmlSource::Url("qrc:/recorder/Main.qml".to_owned()))?;
+    let root = host.load(&QmlSource::Url("qrc:/recorder/Main.qml".to_owned()))?;
     if args.iter().any(|arg| arg == "--smoke-test") {
-        anyhow::ensure!(!loaded.windows.is_empty(), "QML loaded no window");
+        anyhow::ensure!(
+            host.set_root_string_property(root.root_id, "title", "Stream Recorder"),
+            "QML root has no writable window title"
+        );
         host.handle().schedule_quit(800);
     }
     Ok(host.exec())

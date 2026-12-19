@@ -8,7 +8,8 @@ const PAGE_SIZE: usize = 100;
 
 #[derive(Clone)]
 pub struct Endpoint {
-    api: Url,
+    streams: Url,
+    vhosts: Url,
     playback: Url,
 }
 
@@ -24,6 +25,18 @@ pub struct Stream {
 struct Listing {
     code: i32,
     streams: Vec<PublishedStream>,
+}
+
+#[derive(Deserialize)]
+struct VhostListing {
+    code: i32,
+    vhosts: Vec<Vhost>,
+}
+
+#[derive(Deserialize)]
+struct Vhost {
+    id: String,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -57,18 +70,35 @@ impl Endpoint {
             Ok(url)
         }
 
+        let api = base(api)?;
         Ok(Self {
-            api: base(api)?.join("api/v1/streams/")?,
+            streams: api.join("api/v1/streams/")?,
+            vhosts: api.join("api/v1/vhosts/")?,
             playback: base(playback)?,
         })
     }
 
     pub fn discover(&self, client: &Client) -> Result<Vec<Stream>> {
+        let vhosts: VhostListing = client
+            .get(self.vhosts.clone())
+            .send()
+            .context("Could not reach the SRS API")?
+            .error_for_status()?
+            .json()
+            .context("The SRS API did not return a vhost list")?;
+        ensure!(vhosts.code == 0, "SRS API error {}", vhosts.code);
+        let Some(vhost) = vhosts
+            .vhosts
+            .into_iter()
+            .find(|host| host.name == "__defaultVhost__")
+        else {
+            return Ok(Vec::new());
+        };
         let mut streams = Vec::new();
         let mut listed = BTreeSet::new();
         for start in (0..10000).step_by(PAGE_SIZE) {
             let listing: Listing = client
-                .get(self.api.clone())
+                .get(self.streams.clone())
                 .query(&[("start", start), ("count", PAGE_SIZE)])
                 .send()
                 .context("Could not reach the SRS API")?
@@ -79,8 +109,8 @@ impl Endpoint {
 
             let count = listing.streams.len();
             for entry in listing.streams {
-                let id = serde_json::to_string(&(&entry.vhost, &entry.app, &entry.name))?;
-                if entry.publish.active && listed.insert(id.clone()) {
+                let id = serde_json::to_string(&(&entry.app, &entry.name))?;
+                if entry.publish.active && entry.vhost == vhost.id && listed.insert(id.clone()) {
                     let mut url = self.playback.clone();
                     url.path_segments_mut()
                         .expect("validated HTTP base URL")
@@ -89,7 +119,7 @@ impl Endpoint {
                     streams.push(Stream {
                         id,
                         label: format!("{}/{}", entry.app, entry.name),
-                        session: entry.publish.cid.unwrap_or_default(),
+                        session: format!("{}:{}", vhost.id, entry.publish.cid.unwrap_or_default()),
                         url,
                     });
                 }

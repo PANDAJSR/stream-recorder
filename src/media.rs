@@ -473,6 +473,7 @@ struct Recorder {
     view: Arc<View>,
     started: Instant,
     splitting: bool,
+    closed_segments: Vec<(PathBuf, Instant)>,
 }
 
 impl Recorder {
@@ -528,6 +529,7 @@ impl Recorder {
             view,
             started: Instant::now(),
             splitting: false,
+            closed_segments: Vec::new(),
         };
         recorder.pipeline.set_state(gst::State::Playing)?;
         Ok(recorder)
@@ -597,12 +599,8 @@ impl Recorder {
                 if let Some(structure) = message.structure() {
                     if structure.name() == "splitmuxsink-fragment-closed" {
                         let location: String = structure.get("location")?;
-                        let target = Path::new(&location).with_extension("");
-                        fs::rename(&location, &target)
-                            .with_context(|| format!("Could not finalize {}", target.display()))?;
-                        self.view.status.lock().unwrap().last_file =
-                            target.to_string_lossy().into_owned();
-                        self.splitting = false;
+                        self.closed_segments
+                            .push((PathBuf::from(location), Instant::now()));
                     }
                 }
             }
@@ -611,11 +609,31 @@ impl Recorder {
         Ok(false)
     }
 
+    fn finalize_segments(&mut self, force: bool) -> Result<()> {
+        while let Some((source, since)) = self.closed_segments.first() {
+            let target = source.with_extension("");
+            match fs::rename(source, &target) {
+                Ok(()) => {
+                    self.closed_segments.remove(0);
+                    self.view.status.lock().unwrap().last_file =
+                        target.to_string_lossy().into_owned();
+                    self.splitting = false;
+                }
+                Err(_) if !force && since.elapsed() < Duration::from_secs(3) => break,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Could not finalize {}", target.display()))
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn poll(&mut self) -> Result<()> {
         while let Some(message) = self.bus.pop() {
             self.consume(&message)?;
         }
-        Ok(())
+        self.finalize_segments(false)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -627,7 +645,9 @@ impl Recorder {
         while Instant::now() < deadline {
             if let Some(message) = self.bus.timed_pop(gst::ClockTime::from_mseconds(150)) {
                 if self.consume(&message)? {
-                    return self.poll();
+                    self.poll()?;
+                    self.pipeline.set_state(gst::State::Null)?;
+                    return self.finalize_segments(true);
                 }
             }
         }
