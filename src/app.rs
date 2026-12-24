@@ -1,4 +1,4 @@
-use crate::{media, srs};
+use crate::{media, srs, upload};
 use anyhow::{ensure, Context, Result};
 use directories::{ProjectDirs, UserDirs};
 use reqwest::blocking::Client;
@@ -22,6 +22,14 @@ pub struct Settings {
     pub playback: String,
     pub folder: String,
     pub columns: u8,
+    pub segment_seconds: u32,
+    pub webdav: String,
+    pub webdav_user: String,
+    pub webdav_password: String,
+    pub webdav_folder: String,
+    pub vps: String,
+    pub vps_token: String,
+    pub stream_key: String,
 }
 
 impl Default for Settings {
@@ -35,6 +43,14 @@ impl Default for Settings {
             playback: String::new(),
             folder: folder.to_string_lossy().into_owned(),
             columns: 2,
+            segment_seconds: 15,
+            webdav: String::new(),
+            webdav_user: String::new(),
+            webdav_password: String::new(),
+            webdav_folder: "carnival/segments".into(),
+            vps: String::new(),
+            vps_token: String::new(),
+            stream_key: "pgm".into(),
         }
     }
 }
@@ -51,6 +67,7 @@ impl Settings {
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         settings.columns = settings.columns.clamp(1, 4);
+        settings.segment_seconds = settings.segment_seconds.clamp(10, 30);
         settings
     }
 
@@ -89,7 +106,26 @@ impl Settings {
         self.api = self.api.trim().to_owned();
         self.playback = self.playback.trim().to_owned();
         self.folder = self.folder.trim().to_owned();
+        self.webdav = self.webdav.trim().trim_end_matches('/').to_owned();
+        self.webdav_user = self.webdav_user.trim().to_owned();
+        self.webdav_folder = self.webdav_folder.trim_matches('/').to_owned();
+        self.vps = self.vps.trim().trim_end_matches('/').to_owned();
+        self.vps_token = self.vps_token.trim().to_owned();
+        self.stream_key = self.stream_key.trim().to_owned();
         self.columns = self.columns.clamp(1, 4);
+        self.segment_seconds = self.segment_seconds.clamp(10, 30);
+    }
+
+    fn upload_config(&self) -> upload::Config {
+        upload::Config {
+            webdav: self.webdav.clone(),
+            username: self.webdav_user.clone(),
+            password: self.webdav_password.clone(),
+            folder: self.webdav_folder.clone(),
+            vps: self.vps.clone(),
+            token: self.vps_token.clone(),
+            stream_key: self.stream_key.clone(),
+        }
     }
 }
 
@@ -253,11 +289,19 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Pat
             }
             Ok(Command::Apply(request, mut pending)) => {
                 pending.normalize();
-                let server_changed =
-                    pending.api != settings.api || pending.playback != settings.playback;
+                let worker_config_changed = pending.api != settings.api
+                    || pending.playback != settings.playback
+                    || pending.segment_seconds != settings.segment_seconds
+                    || pending.webdav != settings.webdav
+                    || pending.webdav_user != settings.webdav_user
+                    || pending.webdav_password != settings.webdav_password
+                    || pending.webdav_folder != settings.webdav_folder
+                    || pending.vps != settings.vps
+                    || pending.vps_token != settings.vps_token
+                    || pending.stream_key != settings.stream_key;
                 let validated = (|| -> Result<_> {
                     let endpoint = pending.endpoint()?;
-                    if server_changed {
+                    if worker_config_changed {
                         ensure!(
                             workers.values().all(|worker| !worker.view.status().armed),
                             "请先停止录制，再更换 SRS 地址"
@@ -272,7 +316,7 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Pat
                 match validated {
                     Ok(new_endpoint) => {
                         *folder.lock().unwrap() = PathBuf::from(&pending.folder);
-                        if server_changed {
+                        if worker_config_changed {
                             workers
                                 .values()
                                 .for_each(|worker| worker.send(media::Command::Quit));
@@ -282,7 +326,7 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Pat
                         }
                         settings = pending;
                         let mut overview = state.lock().unwrap();
-                        if server_changed {
+                        if worker_config_changed {
                             overview.views.clear();
                             overview.message = if endpoint.is_some() {
                                 "正在连接 SRS…".into()
@@ -324,7 +368,12 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Pat
                 }
                 for stream in &streams {
                     let worker = workers.entry(stream.id.clone()).or_insert_with(|| {
-                        let worker = media::Worker::new(stream, folder.clone());
+                        let worker = media::Worker::new(
+                            stream,
+                            folder.clone(),
+                            settings.segment_seconds,
+                            settings.upload_config(),
+                        );
                         state.views.insert(stream.id.clone(), worker.view.clone());
                         worker
                     });

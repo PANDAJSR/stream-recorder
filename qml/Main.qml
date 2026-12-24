@@ -84,10 +84,10 @@ Controls.ApplicationWindow {
         recording = active
     }
 
-    function applySettings(api, playback, folder, columns) {
+    function applySettings(api, playback, folder, columns, segmentSeconds, webdav, webdavUser, webdavPassword, webdavFolder, vps, vpsToken, streamKey) {
         toolbarError = ""
         pendingRequest = ++requestNumber
-        Recorder.apply_settings(pendingRequest, api, playback, folder, columns)
+        Recorder.apply_settings(pendingRequest, api, playback, folder, columns, segmentSeconds, webdav, webdavUser, webdavPassword, webdavFolder, vps, vpsToken, streamKey)
     }
 
     function resizeGrid(columns) {
@@ -143,6 +143,14 @@ Controls.ApplicationWindow {
             api.text = current.api
             playback.text = current.playback
             folder.text = current.folder
+            segmentSeconds.value = current.segment_seconds || 15
+            webdav.text = current.webdav || ""
+            webdavUser.text = current.webdav_user || ""
+            webdavPassword.text = current.webdav_password || ""
+            webdavFolder.text = current.webdav_folder || "carnival/segments"
+            vps.text = current.vps || ""
+            vpsToken.text = current.vps_token || ""
+            streamKey.text = current.stream_key || "pgm"
             error = ""
         }
 
@@ -188,6 +196,22 @@ Controls.ApplicationWindow {
                         }
                     }
                 }
+                Text { text: "自动分段（秒）"; color: window.ink }
+                Controls.SpinBox { id: segmentSeconds; from: 10; to: 30; stepSize: 5; editable: true; Layout.fillWidth: true }
+                Text { text: "云盘 WebDAV"; color: window.ink }
+                Entry { id: webdav; Layout.fillWidth: true; placeholderText: "http://SeewoPan主机:8088" }
+                Text { text: "云盘用户名"; color: window.ink }
+                Entry { id: webdavUser; Layout.fillWidth: true }
+                Text { text: "云盘密码"; color: window.ink }
+                Entry { id: webdavPassword; Layout.fillWidth: true; echoMode: TextInput.Password }
+                Text { text: "云盘目录"; color: window.ink }
+                Entry { id: webdavFolder; Layout.fillWidth: true; placeholderText: "carnival/segments" }
+                Text { text: "VPS 地址"; color: window.ink }
+                Entry { id: vps; Layout.fillWidth: true; placeholderText: "https://live.example.com" }
+                Text { text: "录制器 Token"; color: window.ink }
+                Entry { id: vpsToken; Layout.fillWidth: true; echoMode: TextInput.Password }
+                Text { text: "流标识"; color: window.ink }
+                Entry { id: streamKey; Layout.fillWidth: true; placeholderText: "pgm" }
             }
             Text {
                 Layout.fillWidth: true
@@ -210,7 +234,7 @@ Controls.ApplicationWindow {
                     enabled: !window.pendingRequest && folder.text.trim().length > 0
                     onClicked: {
                         options.error = ""
-                        window.applySettings(api.text, playback.text, folder.text, window.gridColumns)
+                        window.applySettings(api.text, playback.text, folder.text, window.gridColumns, segmentSeconds.value, webdav.text, webdavUser.text, webdavPassword.text, webdavFolder.text, vps.text, vpsToken.text, streamKey.text)
                     }
                 }
             }

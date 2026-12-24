@@ -44,6 +44,14 @@ pub mod ffi {
             playback: QString,
             folder: QString,
             columns: i32,
+            segment_seconds: i32,
+            webdav: QString,
+            webdav_user: QString,
+            webdav_password: QString,
+            webdav_folder: QString,
+            vps: QString,
+            vps_token: QString,
+            stream_key: QString,
         );
         #[qinvokable]
         fn snapshot(self: &Backend) -> QString;
@@ -81,6 +89,14 @@ impl ffi::Backend {
         playback: QString,
         folder: QString,
         columns: i32,
+        segment_seconds: i32,
+        webdav: QString,
+        webdav_user: QString,
+        webdav_password: QString,
+        webdav_folder: QString,
+        vps: QString,
+        vps_token: QString,
+        stream_key: QString,
     ) {
         self.app.apply(
             request,
@@ -89,6 +105,14 @@ impl ffi::Backend {
                 playback: playback.to_string(),
                 folder: folder.to_string(),
                 columns: columns.clamp(1, 4) as u8,
+                segment_seconds: segment_seconds.clamp(10, 30) as u32,
+                webdav: webdav.to_string(),
+                webdav_user: webdav_user.to_string(),
+                webdav_password: webdav_password.to_string(),
+                webdav_folder: webdav_folder.to_string(),
+                vps: vps.to_string(),
+                vps_token: vps_token.to_string(),
+                stream_key: stream_key.to_string(),
             },
         );
     }

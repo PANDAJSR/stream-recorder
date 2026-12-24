@@ -1,5 +1,6 @@
-use crate::srs::Stream;
+use crate::{srs::Stream, upload};
 use anyhow::{anyhow, ensure, Context, Result};
+use chrono::{DateTime, Utc};
 use gst::prelude::*;
 use serde::Serialize;
 use std::{
@@ -167,14 +168,21 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn new(stream: &Stream, folder: Arc<Mutex<PathBuf>>) -> Self {
+    pub fn new(
+        stream: &Stream,
+        folder: Arc<Mutex<PathBuf>>,
+        segment_seconds: u32,
+        mut upload_config: upload::Config,
+    ) -> Self {
+        upload_config.stream_key = stream.label.clone();
         let (commands, queue) = mpsc::channel();
         let view = Arc::new(View::new(stream.id.clone(), stream.label.clone()));
         let online = Arc::new(Mutex::new(Some(stream.clone())));
         let stream_view = Arc::clone(&view);
         let stream_online = Arc::clone(&online);
         let thread = thread::spawn(move || {
-            Session::new(folder, stream_view).run(&stream_online, queue);
+            Session::new(folder, stream_view, segment_seconds, upload_config)
+                .run(&stream_online, queue);
         });
         Self {
             view,
@@ -351,10 +359,18 @@ struct Session {
     last_video: Instant,
     armed: bool,
     error: Option<String>,
+    segment_seconds: u32,
+    upload_config: upload::Config,
+    live_url: String,
 }
 
 impl Session {
-    fn new(folder: Arc<Mutex<PathBuf>>, view: Arc<View>) -> Self {
+    fn new(
+        folder: Arc<Mutex<PathBuf>>,
+        view: Arc<View>,
+        segment_seconds: u32,
+        upload_config: upload::Config,
+    ) -> Self {
         Self {
             folder,
             view,
@@ -366,6 +382,9 @@ impl Session {
             last_video: Instant::now(),
             armed: false,
             error: None,
+            segment_seconds: segment_seconds.clamp(10, 30),
+            upload_config,
+            live_url: String::new(),
         }
     }
 
@@ -404,6 +423,7 @@ impl Session {
         }
 
         if let Some(stream) = published {
+            self.live_url = stream.url.to_string();
             if self.input.is_none() && Instant::now() >= self.retry {
                 match Input::new(stream.url.as_str(), &self.view) {
                     Ok(input) => {
@@ -443,6 +463,13 @@ impl Session {
         if let Some(Err(error)) = mux_health {
             self.recording_failed(error);
         }
+        if self.recorder.as_ref().is_some_and(|recorder| {
+            recorder.segment_started.elapsed().as_secs() >= self.segment_seconds as u64
+        }) {
+            if let Some(recorder) = &mut self.recorder {
+                recorder.split();
+            }
+        }
         self.update_view(published.is_some());
     }
 
@@ -465,6 +492,8 @@ impl Session {
                     caps,
                     self.audio_caps.as_deref(),
                     base,
+                    self.upload_config.clone(),
+                    &self.live_url,
                 )?);
             }
         }
@@ -536,6 +565,14 @@ impl Session {
     }
 }
 
+struct ClosedSegment {
+    source: PathBuf,
+    since: Instant,
+    sequence: u32,
+    start_at: DateTime<Utc>,
+    end_at: DateTime<Utc>,
+}
+
 struct Recorder {
     pipeline: gst::Pipeline,
     mux: gst::Element,
@@ -545,8 +582,12 @@ struct Recorder {
     base: gst::ClockTime,
     view: Arc<View>,
     started: Instant,
+    segment_started: Instant,
+    segment_started_at: DateTime<Utc>,
+    next_sequence: u32,
     splitting: bool,
-    closed_segments: Vec<(PathBuf, Instant)>,
+    closed_segments: Vec<ClosedSegment>,
+    uploader: upload::Uploader,
 }
 
 impl Recorder {
@@ -556,6 +597,8 @@ impl Recorder {
         video_caps: &gst::CapsRef,
         audio_caps: Option<&gst::CapsRef>,
         base: gst::ClockTime,
+        upload_config: upload::Config,
+        live_url: &str,
     ) -> Result<Self> {
         let label = view.status().label;
         let name: String = label
@@ -577,6 +620,7 @@ impl Recorder {
             .join(&prefix)
             .to_string_lossy()
             .replace('%', "%%");
+        let file_prefix = prefix.clone();
         let pipeline = gst::Pipeline::new();
         let mux = gst::ElementFactory::make("splitmuxsink")
             .property("async-finalize", true)
@@ -588,7 +632,7 @@ impl Recorder {
             let path = folder
                 .lock()
                 .unwrap()
-                .join(format!("{prefix}-{segment:05}.mp4.part"));
+                .join(format!("{file_prefix}-{segment:05}.mp4.part"));
             Some(path.to_string_lossy().as_ref().to_value())
         });
         pipeline.add(&mux)?;
@@ -598,6 +642,18 @@ impl Recorder {
             .map(|caps| Self::source(&pipeline, &mux, "audio_%u", caps))
             .transpose()?;
         let bus = pipeline.bus().context("No recording bus")?;
+        let started_at = Utc::now();
+        let session_id = format!("{}-{}", prefix, started_at.timestamp_millis());
+        let stream_key = upload_config.stream_key.clone();
+        let uploader = upload::Uploader::new(
+            upload_config,
+            upload::SessionInfo {
+                id: session_id,
+                started_at,
+                stream_key,
+                live_url: live_url.to_owned(),
+            },
+        );
         let recorder = Self {
             pipeline,
             mux,
@@ -607,8 +663,12 @@ impl Recorder {
             base,
             view,
             started: Instant::now(),
+            segment_started: Instant::now(),
+            segment_started_at: started_at,
+            next_sequence: 0,
             splitting: false,
             closed_segments: Vec::new(),
+            uploader,
         };
         recorder.pipeline.set_state(gst::State::Playing)?;
         Ok(recorder)
@@ -678,8 +738,17 @@ impl Recorder {
                 if let Some(structure) = message.structure() {
                     if structure.name() == "splitmuxsink-fragment-closed" {
                         let location: String = structure.get("location")?;
-                        self.closed_segments
-                            .push((PathBuf::from(location), Instant::now()));
+                        let end_at = Utc::now();
+                        self.closed_segments.push(ClosedSegment {
+                            source: PathBuf::from(location),
+                            since: Instant::now(),
+                            sequence: self.next_sequence,
+                            start_at: self.segment_started_at,
+                            end_at,
+                        });
+                        self.next_sequence = self.next_sequence.saturating_add(1);
+                        self.segment_started_at = end_at;
+                        self.segment_started = Instant::now();
                     }
                 }
             }
@@ -689,16 +758,22 @@ impl Recorder {
     }
 
     fn finalize_segments(&mut self, force: bool) -> Result<()> {
-        while let Some((source, since)) = self.closed_segments.first() {
-            let target = source.with_extension("");
-            match fs::rename(source, &target) {
+        while let Some(segment) = self.closed_segments.first() {
+            let target = segment.source.with_extension("");
+            match fs::rename(&segment.source, &target) {
                 Ok(()) => {
-                    self.closed_segments.remove(0);
+                    let segment = self.closed_segments.remove(0);
                     self.view.status.lock().unwrap().last_file =
                         target.to_string_lossy().into_owned();
+                    self.uploader.submit(upload::SegmentJob {
+                        path: target.clone(),
+                        sequence: segment.sequence,
+                        start_at: segment.start_at,
+                        end_at: segment.end_at,
+                    });
                     self.splitting = false;
                 }
-                Err(_) if !force && since.elapsed() < Duration::from_secs(3) => break,
+                Err(_) if !force && segment.since.elapsed() < Duration::from_secs(3) => break,
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("Could not finalize {}", target.display()))
@@ -750,7 +825,7 @@ pub fn smoke_test(url: &str, folder: &Path) -> Result<()> {
         url: url.parse()?,
     };
     let destination = Arc::new(Mutex::new(folder.to_path_buf()));
-    let worker = Worker::new(&stream, destination.clone());
+    let worker = Worker::new(&stream, destination.clone(), 15, upload::Config::default());
     let wait_for = |check: &dyn Fn(&Status) -> bool| -> Result<()> {
         for _ in 0..150 {
             let status = worker.view.status();

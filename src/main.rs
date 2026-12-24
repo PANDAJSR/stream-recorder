@@ -4,6 +4,7 @@ mod app;
 mod media;
 mod srs;
 mod ui;
+mod upload;
 
 use anyhow::Result;
 use rinui_host::{AppIdentity, HostConfig, QmlSource, RinUIHost};

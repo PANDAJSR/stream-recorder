@@ -34,3 +34,19 @@
 - Rust stable、Qt 6.12（包含 Qt5Compat 和 ShaderTools）、C++ 编译器、GStreamer 1.22+ 运行时与开发包。
 - Windows 使用 MSVC x64 和官方 GStreamer MSVC 开发包。将 Qt 的 `qmake` 放进 PATH 或设置 `QMAKE`，将 GStreamer 的 `lib/pkgconfig` 加进 `PKG_CONFIG_PATH`。
 - `cargo build --locked`。Windows 打包和冒烟测试见 [工作流](.github/workflows/windows.yml)。
+
+## 时移分段上传
+
+在「选项」中可以配置自动分段和上传目标。
+
+- 自动分段时长支持 10–30 秒，默认 15 秒
+- 云盘 WebDAV 填写运行 SeewoPan WebDAV 代理的地址
+- 云盘用户名和密码使用 WebDAV 代理的认证信息
+- 云盘目录填写分段文件保存目录，例如 `carnival/segments`
+- VPS 地址填写观看端服务的根地址
+- 录制器 Token 必须与 VPS 的 `RECORDER_TOKEN` 一致
+- 流标识默认是 `pgm`
+
+每个分段会在关键帧处封存为 MP4，录制不会等待上传完成。上传失败的分段会留在本地并在后台重试。上传成功后，录制器从 SeewoPan 直链接口获取公开 URL，再把时间元数据提交到 VPS。
+
+VPS 观看端需要设置 `ADMIN_PASSWORD`、`RECORDER_TOKEN` 和 `TIMESHIFT_DATA_FILE`。管理员页面地址是 `/admin`。
