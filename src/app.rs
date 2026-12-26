@@ -116,7 +116,7 @@ impl Settings {
         self.segment_seconds = self.segment_seconds.clamp(10, 30);
     }
 
-    fn upload_config(&self) -> upload::Config {
+    fn upload_config(&self, config_path: Option<&Path>) -> upload::Config {
         upload::Config {
             webdav: self.webdav.clone(),
             username: self.webdav_user.clone(),
@@ -125,6 +125,9 @@ impl Settings {
             vps: self.vps.clone(),
             token: self.vps_token.clone(),
             stream_key: self.stream_key.clone(),
+            queue_dir: config_path
+                .and_then(Path::parent)
+                .map(|path| path.join("pending-uploads")),
         }
     }
 }
@@ -269,6 +272,7 @@ impl Drop for App {
 fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Path>) -> Result<()> {
     let client = Client::builder().timeout(Duration::from_secs(3)).build()?;
     let mut settings = state.lock().unwrap().settings.clone();
+    upload::Uploader::resume(settings.upload_config(config));
     let mut endpoint = match settings.endpoint() {
         Ok(endpoint) => endpoint,
         Err(error) => {
@@ -372,7 +376,7 @@ fn run(state: &Mutex<Overview>, rx: mpsc::Receiver<Command>, config: Option<&Pat
                             stream,
                             folder.clone(),
                             settings.segment_seconds,
-                            settings.upload_config(),
+                            settings.upload_config(config),
                         );
                         state.views.insert(stream.id.clone(), worker.view.clone());
                         worker
